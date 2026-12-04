@@ -4,6 +4,7 @@ from peewee import Model
 from playhouse.dataset import DataSet
 from playhouse.kingbase_native import KingbaseMySQLDatabase
 from playhouse.kingbase_native import KingbaseOracleDatabase
+from playhouse.kingbase_native import KingbaseSQLServerDatabase
 from playhouse.kingbase_reflection import KingbaseIntrospector
 from playhouse.migrate import SchemaMigrator
 
@@ -11,7 +12,8 @@ from playhouse.migrate import SchemaMigrator
 class KingbaseDataSet(DataSet):
     def __init__(self, database, include_views=False, **kwargs):
         if not isinstance(database, (KingbaseMySQLDatabase,
-                                     KingbaseOracleDatabase)):
+                                     KingbaseOracleDatabase,
+                                     KingbaseSQLServerDatabase)):
             raise ValueError('KingbaseDataSet requires a Kingbase database')
         self._url = None
         self._database = database

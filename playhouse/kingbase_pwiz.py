@@ -15,6 +15,7 @@ from pwiz import print_models
 
 from playhouse.kingbase_native import KingbaseMySQLDatabase
 from playhouse.kingbase_native import KingbaseOracleDatabase
+from playhouse.kingbase_native import KingbaseSQLServerDatabase
 from playhouse.kingbase_reflection import KingbaseIntrospector
 
 
@@ -29,8 +30,12 @@ def render_models(database, tables=None, schema=None, include_views=False,
         database_class = KingbaseOracleDatabase
         database_key = 'KINGBASE_ORACLE_DB'
         port_key = 'KINGBASE_ORACLE_PORT'
+    elif isinstance(database, KingbaseSQLServerDatabase):
+        database_class = KingbaseSQLServerDatabase
+        database_key = 'KINGBASE_SQLSERVER_DB'
+        port_key = 'KINGBASE_SQLSERVER_PORT'
     else:
-        raise ValueError('Expected a Kingbase MySQL or Oracle database')
+        raise ValueError('Expected a Kingbase MySQL, Oracle or SQL Server database')
 
     introspector = KingbaseIntrospector.from_database(
         database, schema=schema, field_overrides=field_overrides)
@@ -58,7 +63,8 @@ def render_models(database, tables=None, schema=None, include_views=False,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=('mysql', 'oracle'), required=True)
+    parser.add_argument('--mode', choices=('mysql', 'oracle', 'sqlserver'),
+                        required=True)
     parser.add_argument('--database', required=True)
     parser.add_argument('--schema')
     parser.add_argument('--tables', help='Comma-separated physical table names')
@@ -68,10 +74,16 @@ def main(argv=None):
                         help='Explicitly map a character column to UUIDField')
     args = parser.parse_args(argv)
 
-    port_key = ('KINGBASE_MYSQL_PORT' if args.mode == 'mysql'
-                else 'KINGBASE_ORACLE_PORT')
-    database_class = (KingbaseMySQLDatabase if args.mode == 'mysql'
-                      else KingbaseOracleDatabase)
+    port_key = {
+        'mysql': 'KINGBASE_MYSQL_PORT',
+        'oracle': 'KINGBASE_ORACLE_PORT',
+        'sqlserver': 'KINGBASE_SQLSERVER_PORT',
+    }[args.mode]
+    database_class = {
+        'mysql': KingbaseMySQLDatabase,
+        'oracle': KingbaseOracleDatabase,
+        'sqlserver': KingbaseSQLServerDatabase,
+    }[args.mode]
     required = ('KINGBASE_HOST', port_key, 'KINGBASE_USER', 'KINGBASE_PASSWORD')
     missing = [key for key in required if not os.environ.get(key)]
     if missing:

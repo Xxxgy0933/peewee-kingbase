@@ -14,3 +14,4 @@ lsm.so
 regexp.so
 tests/kingbase/.env.local
 tests/kingbase/.env.*.local
+/tests/kingbase/results/

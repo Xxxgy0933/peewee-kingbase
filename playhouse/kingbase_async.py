@@ -19,48 +19,42 @@ from playhouse.kingbase_native import KingbaseSQLServerDatabase
 
 
 try:
-    import asyncpg
-    from asyncpg.exceptions import ConnectionDoesNotExistError
-    from asyncpg.exceptions import ConnectionFailureError
-    from asyncpg.exceptions import DataError as AsyncpgDataError
-    from asyncpg.exceptions import IntegrityConstraintViolationError
-    from asyncpg.exceptions import InterfaceError as AsyncpgInterfaceError
-    from asyncpg.exceptions import PostgresConnectionError
-    from asyncpg.exceptions import PostgresError
-    from asyncpg.exceptions import SyntaxOrAccessError
+    import asynckb
+    from asynckb.exceptions import ConnectionDoesNotExistError
+    from asynckb.exceptions import ConnectionFailureError
+    from asynckb.exceptions import DataError as AsynckbDataError
+    from asynckb.exceptions import IntegrityConstraintViolationError
+    from asynckb.exceptions import InterfaceError as AsynckbInterfaceError
+    from asynckb.exceptions import PostgresConnectionError
+    from asynckb.exceptions import PostgresError
+    from asynckb.exceptions import SyntaxOrAccessError
 except ImportError:
-    asyncpg = None
+    asynckb = None
 
 
 logger = logging.getLogger(__name__)
 
 
-def _require_asyncpg_kes():
-    """Reject the upstream asyncpg package before attempting a connection.
-
-    asyncpg-kes deliberately exports the same ``asyncpg`` module name, but
-    only its ``connect()`` accepts the ``kes_mode`` argument passed by the
-    Kingbase pool. Checking that capability also works for an editable source
-    installation, where distribution metadata may be unavailable.
-    """
-    if asyncpg is None:
+def _require_asynckb():
+    """Require the Kingbase async driver with compatibility-mode support."""
+    if asynckb is None:
         raise ImproperlyConfigured(
-            'Kingbase async connections require asyncpg-kes.')
+            'Kingbase async connections require asynckb.')
     try:
-        parameters = inspect.signature(asyncpg.connect).parameters
+        parameters = inspect.signature(asynckb.connect).parameters
     except (AttributeError, TypeError, ValueError):
         parameters = {}
     if 'kes_mode' not in parameters:
         raise ImproperlyConfigured(
-            'Kingbase async connections require asyncpg-kes; the imported '
-            'asyncpg driver does not support kes_mode.')
-    return asyncpg
+            'The installed asynckb driver does not support kes_mode.')
+    return asynckb
 
-#: 对外暴露的核心组件：仅两个数据库封装类。
+#: 对外暴露的三模式数据库封装类。
 #: AST 方言、Connection Codec、事务 helper 均为内部实现细节，不对外导出。
 __all__ = [
     'AsyncKingbaseMySQLDatabase',
     'AsyncKingbaseOracleDatabase',
+    'AsyncKingbaseSQLServerDatabase',
 ]
 
 _DOLLAR_QUOTE = re.compile(r'\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$')
@@ -69,7 +63,7 @@ _DOLLAR_QUOTE = re.compile(r'\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$')
 def async_exception_wrapper(func):
     """异步执行出口的异常映射装饰器。
 
-    将 asyncpg / asyncpg-kes 的原生异常精确转换为 Peewee 标准异常谱系，
+    将 asynckb 的原生异常精确转换为 Peewee 标准异常谱系，
     使上层业务的 ``try...except peewee.IntegrityError`` 等写法在同步与
     异步两条链路上行为完全一致。转换时以 ``raise ... from exc`` 保留
     原始异常链，数据库原始报错信息不丢失。
@@ -89,21 +83,21 @@ def async_exception_wrapper(func):
     """
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
-        if asyncpg is None:
+        if asynckb is None:
             raise ImproperlyConfigured(
-                'asyncpg (asyncpg-kes) is not installed')
+                'asynckb is not installed')
         try:
             return await func(*args, **kwargs)
         except IntegrityConstraintViolationError as exc:
             raise PeeweeIntegrityError(str(exc)) from exc
         except SyntaxOrAccessError as exc:
             raise PeeweeProgrammingError(str(exc)) from exc
-        except AsyncpgDataError as exc:
+        except AsynckbDataError as exc:
             raise PeeweeDataError(str(exc)) from exc
         except (PostgresConnectionError,
                 ConnectionDoesNotExistError,
                 ConnectionFailureError,
-                AsyncpgInterfaceError) as exc:
+                AsynckbInterfaceError) as exc:
             raise PeeweeOperationalError(str(exc)) from exc
         except PostgresError as exc:
             raise PeeweeDatabaseError(str(exc)) from exc
@@ -111,11 +105,11 @@ def async_exception_wrapper(func):
 
 
 class AsyncKingbaseDatabaseMixin(object):
-    """封装 asyncpg 连接池与 %s -> $1 占位符转换的异步金仓基类。
+    """封装 asynckb 连接池与 %s -> $1 占位符转换的异步金仓基类。
 
     设计目标与 playhouse.pwasyncio.AsyncDatabaseMixin 对齐：
-      - 延迟创建 asyncpg 连接池；
-      - 通过 `kes_mode` 显式告知 asyncpg-kes 驱动当前金仓兼容模式；
+      - 延迟创建 asynckb 连接池；
+      - 通过 `kes_mode` 显式告知 asynckb 驱动当前金仓兼容模式；
       - 所有底层执行路径统一做占位符转换，方言 AST 保持零侵入；
       - 连接池与锁全部绑定当前运行的事件循环，天然适配 ASGI 多 Worker 场景。
     """
@@ -126,7 +120,7 @@ class AsyncKingbaseDatabaseMixin(object):
         self._pool_size = kwargs.pop('pool_size', 10)
         self._pool_min_size = kwargs.pop('pool_min_size', 1)
         self._acquire_timeout = kwargs.pop('acquire_timeout', 10)
-        # 物理建连超时：透传给 asyncpg.create_pool(**connect_kwargs)，
+        # 物理建连超时：透传给 asynckb.create_pool(**connect_kwargs)，
         # 约束单个新连接的 TCP/握手时长；与 acquire_timeout（池排队等待）
         # 是两个独立概念。显式传入 0/None 可回退驱动默认值。
         self._connect_timeout = kwargs.pop('connect_timeout', 10)
@@ -170,17 +164,17 @@ class AsyncKingbaseDatabaseMixin(object):
             try:
                 await pool.close()
             except Exception:
-                logger.warning('Error closing asyncpg pool', exc_info=True)
+                logger.warning('Error closing asynckb pool', exc_info=True)
 
     async def _init_connection(self, conn):
-        """asyncpg 连接初始化回调：注册 JSON / JSONB 编解码。
+        """asynckb 连接初始化回调：注册 JSON / JSONB 编解码。
 
         保证 Python 的 dict / list 与数据库端 JSON、JSONB 类型透明互转，
         让 ``aget / alist`` 取回的结果保持原生 Python 类型。
         """
         if self.kes_mode == 'sqlserver':
             # V9R4C19 returns sys.int for ordinary SELECT/IDENTITY values.
-            # Without a scalar codec asyncpg's type-introspection query
+            # Without a scalar codec asynckb's type-introspection query
             # recursively introspects its own sys.int result.
             await conn.set_type_codec(
                 'int', encoder=str, decoder=int,
@@ -206,7 +200,7 @@ class AsyncKingbaseDatabaseMixin(object):
             await conn.execute('SET arithabort ON')
 
     async def acreate_pool(self):
-        driver = _require_asyncpg_kes()
+        driver = _require_asynckb()
         loop = asyncio.get_running_loop()
 
         # 跨事件循环：旧池归属于其他循环，先静默关闭再按需重建。
@@ -403,11 +397,11 @@ class AsyncKingbaseDatabaseMixin(object):
     async def aexecute(self, sql, params=None):
         """执行写语句并返回执行结果。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes，从连接池申请连接执行。
+        纯异步非阻塞接口：底层直连 asynckb，从连接池申请连接执行。
 
         :param sql: 原生 SQL 字符串，或任意 Peewee Query 对象（自动提取 SQL）。
         :param params: 查询参数元组/列表；传 Query 对象时该参数可省略。
-        :return: asyncpg 命令执行结果（命令状态字符串等）。
+        :return: asynckb 命令执行结果（命令状态字符串等）。
         """
         sql, params = self._resolve_sql(sql, params)
         conn, release = await self._conn()
@@ -426,11 +420,11 @@ class AsyncKingbaseDatabaseMixin(object):
     async def afetchrow(self, sql, params=None):
         """执行查询并取回结果集的单行（Record 或 None）。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。
+        纯异步非阻塞接口：底层直连 asynckb。
 
         :param sql: 原生 SQL 字符串，或任意 Peewee Query 对象。
         :param params: 查询参数元组/列表；传 Query 对象时该参数可省略。
-        :return: asyncpg ``Record``；无结果时返回 ``None``。
+        :return: asynckb ``Record``；无结果时返回 ``None``。
         """
         sql, params = self._resolve_sql(sql, params)
         conn, release = await self._conn()
@@ -449,7 +443,7 @@ class AsyncKingbaseDatabaseMixin(object):
     async def afetchval(self, sql, params=None):
         """执行查询并取回结果集首行首列的单值。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。
+        纯异步非阻塞接口：底层直连 asynckb。
 
         :param sql: 原生 SQL 字符串，或任意 Peewee Query 对象。
         :param params: 查询参数元组/列表；传 Query 对象时该参数可省略。
@@ -471,7 +465,7 @@ class AsyncKingbaseDatabaseMixin(object):
     def atransaction(self, **kwargs):
         """异步事务上下文管理器：``async with db.atransaction():``
 
-        纯异步接口，底层直连 asyncpg-kes。进入后利用本实例的 ``ContextVar`` 把活动
+        纯异步接口，底层直连 asynckb。进入后利用本实例的 ``ContextVar`` 把活动
         连接写入上下文，事务内所有执行入口（含深层 Service 调用、
         ``asyncio.create_task`` 派生的子协程）都会**无感级联**复用该连接。
 
@@ -485,7 +479,7 @@ class AsyncKingbaseDatabaseMixin(object):
 
     @staticmethod
     def _row_to_model(query, row):
-        """按字段列名把 asyncpg Record 组装成模型实例。"""
+        """按字段列名把 asynckb Record 组装成模型实例。"""
         model = query.model
         meta = model._meta
         data = dict(row)
@@ -499,7 +493,7 @@ class AsyncKingbaseDatabaseMixin(object):
     async def aget(self, query):
         """执行查询并返回单条模型实例；无结果抛 ``DoesNotExist``。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes，经 Record + 字段映射构造实例。
+        纯异步非阻塞接口：底层直连 asynckb，经 Record + 字段映射构造实例。
         """
         row = await self.afetchrow(query)
         if row is None:
@@ -510,7 +504,7 @@ class AsyncKingbaseDatabaseMixin(object):
     async def alist(self, query):
         """执行查询并返回模型实例列表。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。
+        纯异步非阻塞接口：底层直连 asynckb。
         """
         sql, params = query.sql()
         conn, release = await self._conn()
@@ -530,7 +524,7 @@ class AsyncKingbaseDatabaseMixin(object):
     async def acount(self, query):
         """对给定的查询执行 ``SELECT COUNT(*)`` 并返回行数。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。
+        纯异步非阻塞接口：底层直连 asynckb。
         """
         sql, params = query.sql()
         wrapped = 'SELECT COUNT(*) FROM (%s) AS _count' % sql
@@ -539,14 +533,14 @@ class AsyncKingbaseDatabaseMixin(object):
     async def aexists(self, query):
         """返回查询是否至少命中一行（布尔值）。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。
+        纯异步非阻塞接口：底层直连 asynckb。
         """
         return await self.acount(query) > 0
 
     async def ainsert(self, query, returning=None):
         """执行 Insert 并通过 RETURNING 回填主键。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。
+        纯异步非阻塞接口：底层直连 asynckb。
 
         Kingbase 双模式底层均为 PG 协议，显式 ``returning`` 即可取回主键；
         显式指定比依赖 ``returning_clause`` 标志更可控。
@@ -568,7 +562,7 @@ class AsyncKingbaseDatabaseMixin(object):
     async def acreate(self, model, **kwargs):
         """创建模型实例、执行插入并回填主键；等价于 ``Model.create()``。
 
-        纯异步非阻塞接口：底层直连 asyncpg-kes。返回的实例 ``id`` 已通过
+        纯异步非阻塞接口：底层直连 asynckb。返回的实例 ``id`` 已通过
         RETURNING 回填，可直接使用。
         """
         instance = model(**kwargs)
@@ -601,7 +595,7 @@ class AsyncKingbaseDatabaseMixin(object):
 
 
 class _AsyncKingbaseTransaction(object):
-    """asyncpg 事务上下文：``async with db.atransaction():``
+    """asynckb 事务上下文：``async with db.atransaction():``
 
     进入时从连接池取出一条连接并开启事务，随后把该连接写入
     所属数据库对象的 ContextVar，事务内所有执行入口（含深层调用
@@ -663,7 +657,7 @@ class AsyncKingbaseOracleDatabase(AsyncKingbaseDatabaseMixin,
 
 class AsyncKingbaseSQLServerDatabase(AsyncKingbaseDatabaseMixin,
                                      KingbaseSQLServerDatabase):
-    """KingbaseES SQL Server mode using the asyncpg-kes SQL Server driver."""
+    """KingbaseES SQL Server mode using the asynckb SQL Server driver."""
 
     kes_mode = 'sqlserver'
 

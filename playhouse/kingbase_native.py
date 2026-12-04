@@ -207,6 +207,33 @@ def _catalog_foreign_keys(database, table, schema):
             in cursor.fetchall()]
 
 
+def _sqlserver_catalog_foreign_keys(database, table, schema):
+    # SQL Server compatibility parsing rejects c.conkey[ord.i]. Pair the
+    # source and target attribute numbers by their unnest ordinal instead.
+    cursor = database.execute_sql(
+        'SELECT a.attname, rt.relname, ra.attname, c.conname, '
+        'c.confdeltype, c.confupdtype '
+        'FROM pg_catalog.pg_constraint c '
+        'JOIN pg_catalog.pg_class t ON t.oid = c.conrelid '
+        'JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace '
+        'JOIN pg_catalog.pg_class rt ON rt.oid = c.confrelid '
+        'JOIN unnest(c.conkey) WITH ORDINALITY AS ck(attnum, ord) ON TRUE '
+        'JOIN unnest(c.confkey) WITH ORDINALITY AS rk(attnum, ord) '
+        'ON rk.ord = ck.ord '
+        'JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid '
+        'AND a.attnum = ck.attnum '
+        'JOIN pg_catalog.pg_attribute ra ON ra.attrelid = rt.oid '
+        'AND ra.attnum = rk.attnum '
+        "WHERE c.contype = 'f' AND t.relname = %s AND n.nspname = %s "
+        'ORDER BY c.conname, ck.ord', (table, schema))
+    actions = {'a': 'NO ACTION', 'r': 'RESTRICT', 'c': 'CASCADE',
+               'n': 'SET NULL', 'd': 'SET DEFAULT'}
+    return [ForeignKeyMetadata(column, dest_table, dest_column, table,
+                               name, actions[delete], actions[update])
+            for column, dest_table, dest_column, name, delete, update
+            in cursor.fetchall()]
+
+
 def _mysql_reflected_full_type(data_type, char_length, precision, scale):
     """Expose MySQL-compatible declarations despite PostgreSQL catalog types."""
     base = str(data_type).lower()
@@ -262,14 +289,17 @@ def _create_kingbase_indexes(schema, safe, skip_field_uniques=False):
 
 def _schema_constraint_exists(schema, name, kind):
     meta = schema.model._meta
+    normalize = getattr(schema.database, '_schema', None)
+    namespace = normalize(meta.schema) if normalize else (meta.schema or 'public')
     cursor = schema.database.execute_sql(
         'SELECT 1 FROM pg_catalog.pg_constraint c '
         'JOIN pg_catalog.pg_class t ON t.oid = c.conrelid '
         'JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace '
-        'WHERE LOWER(c.conname) = LOWER(%s) AND c.contype = %s '
+        'WHERE (LOWER(c.conname) = LOWER(%s) '
+        'OR LOWER(c.conname) = LOWER(%s)) '
+        'AND c.contype = %s '
         'AND t.relname = %s AND n.nspname = %s',
-        (_catalog_identifier(name), kind, meta.table_name,
-         meta.schema or 'public'))
+        (name, _catalog_identifier(name), kind, meta.table_name, namespace))
     return cursor.fetchone() is not None
 
 
@@ -278,10 +308,7 @@ def _catalog_identifier(name):
 
 
 def _catalog_foreign_key_name(field):
-    # Peewee limits generated constraint names to 64 characters, while the
-    # server's PostgreSQL catalog stores at most 63 bytes of the identifier.
-    name = _truncate_constraint_name(field.get_constraint_name())
-    return _catalog_identifier(name)
+    return _truncate_constraint_name(field.get_constraint_name())
 
 # 2. 定义金仓原生数据库引擎
 class KingbaseDatabase(PostgresqlDatabase):
@@ -767,10 +794,11 @@ class KingbaseMySQLDatabase(MySQLDatabase):
     def get_tables(self, schema=None):
         schema = self._normalize_schema_name(schema)
         cursor = self.execute_sql(
-            'SELECT table_name FROM information_schema.tables '
-            'WHERE table_schema = %s AND table_type = %s '
-            'ORDER BY table_name',
-            (schema, 'BASE TABLE'))
+            'SELECT c.relname FROM pg_catalog.pg_class AS c '
+            'JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace '
+            "WHERE n.nspname = %s AND c.relkind IN ('r', 'p') "
+            'ORDER BY c.relname',
+            (schema,))
         return [table for table, in cursor.fetchall()]
 
     def get_views(self, schema=None):
@@ -849,18 +877,18 @@ class KingbaseMySQLDatabase(MySQLDatabase):
         return cursor.lastrowid
 
     def table_exists(self, table_name, schema=None):
-        """
-        4. 【优雅的元数据补丁】抛弃 MySQL 的 DATABASE()
-        利用底层的 information_schema 跨维度查询表是否存在
-        """
+        """Check a table in the target schema without reading size metadata."""
         if is_model(table_name):
             schema = table_name._meta.schema
             table_name = table_name._meta.table_name
         schema = self._normalize_schema_name(schema)
+        # information_schema.tables invokes sys_freespace on this KingbaseES
+        # version, which is unavailable to ordinary database roles.
         query = """
-            SELECT 1 FROM information_schema.tables
-            WHERE table_name = %s
-            AND table_schema = %s
+            SELECT 1 FROM pg_catalog.pg_class AS c
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE c.relname = %s AND n.nspname = %s
+              AND c.relkind IN ('r', 'p')
         """
         cursor = self.execute_sql(query, (table_name, schema))
         return cursor.fetchone() is not None
@@ -1084,6 +1112,8 @@ class KingbaseOracleSchemaManager(KingbaseMySQLSchemaManager):
     def ensure_unique_constraints(self, safe=True):
         meta = self.model._meta
         table = meta.table_name
+        table_sql = ('"%s"."%s"' % (meta.schema, table) if meta.schema
+                     else '"%s"' % table)
         for field in meta.sorted_fields:
             if not field.unique or field.primary_key:
                 continue
@@ -1093,8 +1123,8 @@ class KingbaseOracleSchemaManager(KingbaseMySQLSchemaManager):
             if safe and (_schema_constraint_exists(self, cname, 'u') or
                          _schema_constraint_exists(self, legacy_name, 'u')):
                 continue
-            sql = 'ALTER TABLE "%s" ADD CONSTRAINT "%s" UNIQUE ("%s")' % (
-                table, cname, field.column_name)
+            sql = 'ALTER TABLE %s ADD CONSTRAINT "%s" UNIQUE ("%s")' % (
+                table_sql, cname, field.column_name)
             try:
                 self.database.execute_sql(sql)
             except DatabaseError:
@@ -1507,6 +1537,11 @@ class KingbaseSQLServerDatabase(PostgresqlDatabase):
         KingbaseOracleDatabase._implicit_replace_rows)
     _execute_implicit_replace = KingbaseOracleDatabase._execute_implicit_replace
 
+    def get_context_options(self):
+        options = super(KingbaseSQLServerDatabase, self).get_context_options()
+        options['pagination'] = KingbaseOracleDatabase._render_oracle_pagination
+        return options
+
     @property
     def schema_migrator_class(self):
         from playhouse.kingbase_migrate import KingbaseSQLServerMigrator
@@ -1628,12 +1663,23 @@ class KingbaseSQLServerDatabase(PostgresqlDatabase):
             table, self._schema(schema))
 
     def get_primary_keys(self, table, schema=None):
-        return super(KingbaseSQLServerDatabase, self).get_primary_keys(
-            table, self._schema(schema))
+        # In SQL Server mode the information_schema key-column view can omit
+        # IDENTITY-backed primary keys. Read the ordered constraint columns
+        # from the underlying catalog, as with foreign-key reflection.
+        cursor = self.execute_sql(
+            'SELECT a.attname FROM pg_catalog.pg_constraint c '
+            'JOIN pg_catalog.pg_class t ON t.oid = c.conrelid '
+            'JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace '
+            'JOIN unnest(c.conkey) WITH ORDINALITY AS ck(attnum, ord) ON TRUE '
+            'JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid '
+            'AND a.attnum = ck.attnum '
+            "WHERE c.contype = 'p' AND t.relname = %s AND n.nspname = %s "
+            'ORDER BY ck.ord', (table, self._schema(schema)))
+        return [name for name, in cursor.fetchall()]
 
     def get_foreign_keys(self, table, schema=None):
-        return super(KingbaseSQLServerDatabase, self).get_foreign_keys(
-            table, self._schema(schema))
+        return _sqlserver_catalog_foreign_keys(self, table,
+                                               self._schema(schema))
 
     def get_columns(self, table, schema=None):
         schema = self._schema(schema)
